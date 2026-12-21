@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT NOT NULL,
   role TEXT NOT NULL CHECK (role IN ('citizen','official','admin')),
   department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE TABLE IF NOT EXISTS issues (
   id INTEGER PRIMARY KEY,
@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS issues (
   priority_score INTEGER NOT NULL DEFAULT 0,
   department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL,
   ward_id INTEGER REFERENCES wards(id) ON DELETE SET NULL,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   acknowledged_at TEXT,
   resolved_at TEXT
 );
@@ -45,19 +45,19 @@ CREATE TABLE IF NOT EXISTS issue_events (
   old_status TEXT,
   new_status TEXT NOT NULL CHECK (new_status IN ('Reported','Acknowledged','In Progress','Resolved','Rejected')),
   note TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE TABLE IF NOT EXISTS upvotes (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   PRIMARY KEY (user_id, issue_id)
 );
 CREATE TABLE IF NOT EXISTS monthly_votes (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
   month TEXT NOT NULL,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   PRIMARY KEY (user_id, issue_id, month)
 );
 CREATE TABLE IF NOT EXISTS comments (
@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS comments (
   issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   body TEXT NOT NULL,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE TABLE IF NOT EXISTS notifications (
   id INTEGER PRIMARY KEY,
@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS notifications (
   issue_id INTEGER REFERENCES issues(id) ON DELETE CASCADE,
   message TEXT NOT NULL,
   is_read INTEGER NOT NULL DEFAULT 0 CHECK (is_read IN (0,1)),
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE TABLE IF NOT EXISTS point_ledger (
   id INTEGER PRIMARY KEY,
@@ -81,7 +81,7 @@ CREATE TABLE IF NOT EXISTS point_ledger (
   issue_id INTEGER REFERENCES issues(id) ON DELETE SET NULL,
   action TEXT NOT NULL CHECK (action IN ('report','resolved','upvote','vote')),
   points INTEGER NOT NULL,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   period TEXT NOT NULL DEFAULT '',
   UNIQUE (user_id, issue_id, action, period)
 );

@@ -8,14 +8,39 @@ import { schema } from './schema.js';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..', '..');
 export const uploadDir = path.resolve(root, process.env.UPLOAD_DIR || 'uploads');
-const dbPath = path.resolve(root, process.env.DATABASE_PATH || 'data/civicgaps.sqlite');
-fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+const rawDbPath = process.env.DATABASE_PATH || 'data/civicgaps.sqlite';
+const dbPath = rawDbPath === ':memory:' ? ':memory:' : path.resolve(root, rawDbPath);
+if (dbPath !== ':memory:') {
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+}
 fs.mkdirSync(uploadDir, { recursive: true });
+
+export const DEFAULT_DEPARTMENTS = [
+  ['Roads', 'Road maintenance and street safety'],
+  ['Electricity', 'Street lighting and electrical infrastructure'],
+  ['Water Supply', 'Water mains, leaks and public taps'],
+  ['Sanitation', 'Waste collection and public cleanliness'],
+  ['Drainage', 'Stormwater drains and flood prevention']
+];
+
+export const DEFAULT_WARDS = [
+  ['Central Ward', 12.9716, 77.5946],
+  ['Lakeview Ward', 12.9752, 77.6018],
+  ['Market Ward', 12.9678, 77.5869],
+  ['Garden Ward', 12.9632, 77.5984],
+  ['East Park Ward', 12.9804, 77.6122],
+  ['Millers Ward', 12.9872, 77.5921],
+  ['South Gate Ward', 12.9566, 77.5905],
+  ['Tech Park Ward', 12.9688, 77.6165]
+];
 
 export const db = new Database(dbPath);
 db.pragma('foreign_keys = ON');
-db.pragma('journal_mode = WAL');
+if (dbPath !== ':memory:') {
+  db.pragma('journal_mode = WAL');
+}
 db.exec(schema);
+
 const pointColumns = db.pragma('table_info(point_ledger)');
 if (!pointColumns.some(column => column.name === 'period')) {
   db.exec(`
@@ -26,7 +51,7 @@ if (!pointColumns.some(column => column.name === 'period')) {
       issue_id INTEGER REFERENCES issues(id) ON DELETE SET NULL,
       action TEXT NOT NULL CHECK (action IN ('report','resolved','upvote','vote')),
       points INTEGER NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
       period TEXT NOT NULL DEFAULT '',
       UNIQUE (user_id, issue_id, action, period)
     );
@@ -35,4 +60,14 @@ if (!pointColumns.some(column => column.name === 'period')) {
     DROP TABLE point_ledger_legacy;
     CREATE INDEX IF NOT EXISTS idx_points_user_time ON point_ledger(user_id, created_at);
   `);
+}
+
+// Ensure baseline municipal departments and wards exist even when started without running seed.js
+if (db.prepare('SELECT COUNT(*) AS n FROM departments').get().n === 0) {
+  const insertDept = db.prepare('INSERT INTO departments (name, description) VALUES (?, ?)');
+  DEFAULT_DEPARTMENTS.forEach(row => insertDept.run(...row));
+}
+if (db.prepare('SELECT COUNT(*) AS n FROM wards').get().n === 0) {
+  const insertWard = db.prepare('INSERT INTO wards (name, latitude, longitude) VALUES (?, ?, ?)');
+  DEFAULT_WARDS.forEach(row => insertWard.run(...row));
 }

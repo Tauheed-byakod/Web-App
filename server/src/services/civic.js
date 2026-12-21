@@ -10,8 +10,12 @@ const departmentByCategory = {
   Other: 'Roads'
 };
 
+export function defaultDepartmentNameForCategory(category) {
+  return departmentByCategory[category] || null;
+}
+
 export function departmentForCategory(category) {
-  const departmentName = departmentByCategory[category];
+  const departmentName = defaultDepartmentNameForCategory(category);
   return departmentName ? db.prepare('SELECT id,name FROM departments WHERE name=?').get(departmentName) : null;
 }
 
@@ -24,8 +28,20 @@ export const SLA_HOURS = {
   Other: 120
 };
 
+/** Parse SQLite UTC datetime strings ("YYYY-MM-DD HH:MM:SS") or ISO strings reliably as UTC. */
+export function parseUtcDate(value) {
+  if (value instanceof Date) return value;
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(value)) {
+    return new Date(`${value.replace(' ', 'T')}Z`);
+  }
+  return new Date(value);
+}
+
 export function hoursBetween(start, end = new Date()) {
-  return Math.max(0, (new Date(end).getTime() - new Date(start).getTime()) / 3600000);
+  const startMs = parseUtcDate(start).getTime();
+  const endMs = parseUtcDate(end).getTime();
+  if (Number.isNaN(startMs) || Number.isNaN(endMs)) return 0;
+  return Math.max(0, (endMs - startMs) / 3600000);
 }
 
 export function issueMetrics(issue) {
@@ -63,15 +79,17 @@ export function statusNotification(issue, status, io) {
   const targets = new Set([issue.reporter_id]);
   db.prepare('SELECT user_id FROM upvotes WHERE issue_id = ?').all(issue.id).forEach(({ user_id }) => targets.add(user_id));
   db.prepare('SELECT user_id FROM monthly_votes WHERE issue_id = ?').all(issue.id).forEach(({ user_id }) => targets.add(user_id));
-  const insert = db.prepare('INSERT INTO notifications (user_id, issue_id, message) VALUES (?,?,?)');
+  const insert = db.prepare('INSERT INTO notifications (user_id, issue_id, message, created_at) VALUES (?,?,?,?)');
+  const nowIso = new Date().toISOString();
+  const message = `${issue.title} is now ${status}.`;
   for (const userId of targets) {
-    const result = insert.run(userId, issue.id, `${issue.title} is now ${status}.`);
-    io.to(`user:${userId}`).emit('notification', {
+    const result = insert.run(userId, issue.id, message, nowIso);
+    io?.to(`user:${userId}`).emit('notification', {
       id: Number(result.lastInsertRowid),
       issue_id: issue.id,
-      message: `${issue.title} is now ${status}.`,
+      message,
       is_read: 0,
-      created_at: new Date().toISOString()
+      created_at: nowIso
     });
   }
 }

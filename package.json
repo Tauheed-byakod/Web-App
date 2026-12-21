@@ -2,14 +2,17 @@
   "name": "civicgaps",
   "version": "1.0.0",
   "private": true,
-  "description": "A civic issue reporting and public accountability demo",
+  "description": "CivicGaps — municipal issue reporting and public accountability web application",
   "engines": {
     "node": ">=20"
   },
   "scripts": {
     "install:all": "npm install && npm install --prefix server && npm install --prefix client",
     "seed": "npm --prefix server run seed",
-    "dev": "concurrently -k -n api,web -c blue,green \"npm --prefix server run dev\" \"npm --prefix client run dev\""
+    "dev": "concurrently -k -n api,web -c blue,green \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
+    "build": "npm --prefix client run build",
+    "start": "npm --prefix server run start",
+    "test": "npm --prefix server test"
   },
   "devDependencies": {
     "concurrently": "^9.1.2"

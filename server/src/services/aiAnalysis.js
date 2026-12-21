@@ -1,6 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
 import { z } from 'zod';
-import { CIVIC_CATEGORIES, departmentForCategory } from './civic.js';
+import { CIVIC_CATEGORIES, defaultDepartmentNameForCategory, departmentForCategory } from './civic.js';
 
 const responseSchema = z.object({
   category: z.enum(CIVIC_CATEGORIES),
@@ -67,7 +67,7 @@ function ruleBasedResult(description, warning) {
     severityExplanation: `${severityExplanation} This is a rule-based estimate; the image was not analyzed by Gemini.`,
     title: `${category} issue report`,
     description: text.slice(0, 2000),
-    suggestedDepartment: departmentForCategory(category)?.name || null,
+    suggestedDepartment: departmentForCategory(category)?.name || defaultDepartmentNameForCategory(category),
     analysisMode: 'rule-based',
     warning
   };
@@ -140,7 +140,7 @@ Citizen description: ${description || '(No text description provided.)'}`;
     }
     return {
       ...result,
-      suggestedDepartment: departmentForCategory(result.category)?.name || null,
+      suggestedDepartment: departmentForCategory(result.category)?.name || defaultDepartmentNameForCategory(result.category),
       analysisMode: 'gemini',
       warning: null
     };
