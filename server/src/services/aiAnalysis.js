@@ -1,14 +1,26 @@
-import { GoogleGenAI } from '@google/genai';
-import { z } from 'zod';
-import { CIVIC_CATEGORIES, defaultDepartmentNameForCategory, departmentForCategory } from './civic.js';
+import { db } from '../db/index.js';
+import {
+  CIVIC_CATEGORIES,
+  defaultDepartmentNameForCategory,
+  departmentForCategory,
+  nearestWard
+} from './civic.js';
+import { TtlCache, hashInput } from './ai/cache.js';
+import { ensureIssueEmbedding, findSemanticDuplicates } from './ai/embeddings.js';
+import { buildIssueAnalysisPrompt, PROMPT_VERSION } from './ai/prompts.js';
+import { getActiveAiConfig, invokeLlm } from './ai/providers/providerFactory.js';
+import {
+  IssueAnalysisSchema,
+  parseStructuredJson,
+  redactPii,
+  redactSecrets
+} from './ai/schemas.js';
 
-const responseSchema = z.object({
-  category: z.enum(CIVIC_CATEGORIES),
-  severity: z.enum(['Low', 'Medium', 'High']),
-  severityExplanation: z.string().trim().min(8).max(400),
-  title: z.string().trim().min(5).max(120),
-  description: z.string().trim().min(15).max(2000)
-});
+const analysisCache = new TtlCache({ maxEntries: 250, ttlMs: 15 * 60 * 1000 });
+
+export function clearAnalysisCache() {
+  analysisCache.clear();
+}
 
 const categoryRules = [
   ['Pothole', /\b(potholes?|craters?|broken asphalt|damaged road|road surface)\b/i],
@@ -18,37 +30,41 @@ const categoryRules = [
   ['Drainage', /\b(drains?|drainage|flooding|water pooling|blocked runoff|storm ?water)\b/i]
 ];
 
-function ruleBasedCategory(description) {
+function fallbackCategory(description) {
   return categoryRules.find(([, pattern]) => pattern.test(description))?.[0] || 'Other';
 }
 
-function ruleBasedSeverity(description) {
+function fallbackSeverity(description) {
   if (/\b(deep|large|open drain|exposed wire|electrocution|traffic|injur(?:y|ies)|accident|flood(?:ing)?)\b/i.test(description)) {
     return {
       severity: 'High',
-      severityExplanation: 'The description mentions damage or a condition that may create an immediate public safety risk.'
+      priority: 'P2-High',
+      reasoning: 'Fallback keyword check detected damage or a condition that may create a public safety hazard.'
     };
   }
   if (/\b(?:unsafe|not\s+safe|dangerous|safety (?:concern|risk))\b/i.test(description)) {
     return {
       severity: 'Medium',
-      severityExplanation: 'The description raises a safety concern, but does not identify an immediate hazard; an on-site inspection can assess the risk.'
+      priority: 'P3-Standard',
+      reasoning: 'Fallback check detected a safety concern; an on-site inspection is needed to confirm urgency.'
     };
   }
-  if (/\b(blocked|overflow(?:ing)?|leak(?:ing)?|broken|dark|unsafe|near (?:a )?(?:school|crossing|road))\b/i.test(description)) {
+  if (/\b(blocked|overflow(?:ing)?|leak(?:ing)?|broken|dark|near (?:a )?(?:school|crossing|road))\b/i.test(description)) {
     return {
       severity: 'Medium',
-      severityExplanation: 'The description indicates an ongoing civic issue that may disrupt residents or become a safety concern.'
+      priority: 'P3-Standard',
+      reasoning: 'Fallback check indicates an ongoing service disruption requiring standard municipal review.'
     };
   }
   return {
     severity: 'Low',
-    severityExplanation: 'The description does not mention an immediate safety hazard; an on-site inspection can confirm the impact.'
+    priority: 'P4-Low',
+    reasoning: 'Fallback check did not detect urgent hazard terms; standard inspection recommended.'
   };
 }
 
-function complaintFromDescription(description, category) {
-  const text = description.trim().replace(/\s+/g, ' ');
+function fallbackComplaint(description, category) {
+  const text = (description || '').trim().replace(/\s+/g, ' ');
   if (!text) return `Please inspect the reported ${category.toLowerCase()} issue and determine the appropriate corrective action.`;
   if (/\broads?\b/i.test(text) && /\b(?:unsafe|not\s+safe|dangerous|safety (?:concern|risk))\b/i.test(text)) {
     return 'Please inspect the roads and address the reported safety concern.';
@@ -57,95 +73,241 @@ function complaintFromDescription(description, category) {
   return `${sentence.replace(/[.!?]+$/, '')}. Please inspect and address this issue.`;
 }
 
-function ruleBasedResult(description, warning) {
-  const category = ruleBasedCategory(description);
-  const { severity, severityExplanation } = ruleBasedSeverity(description);
-  const text = complaintFromDescription(description, category);
+function buildUnavailableFallback({ description, warning, similarIssues = [], provider = null, model = null }) {
+  const category = fallbackCategory(description || '');
+  const { severity, priority, reasoning } = fallbackSeverity(description || '');
+  const complaint = fallbackComplaint(description || '', category);
+  const deptName = departmentForCategory(category)?.name || defaultDepartmentNameForCategory(category);
+  const summary = `${category} issue reported (${severity.toLowerCase()} estimated severity). AI analysis was unavailable; basic fallback values applied.`;
+
   return {
+    aiAvailable: false,
+    analysisMode: 'fallback',
+    provider,
+    model,
     category,
+    suggestedDepartment: deptName,
+    department: deptName,
     severity,
-    severityExplanation: `${severityExplanation} This is a rule-based estimate; the image was not analyzed by Gemini.`,
+    priority,
+    severityExplanation: `${reasoning} (Transparent fallback — not AI-generated.)`,
+    reasoning: `${reasoning} (Transparent fallback — not AI-generated.)`,
     title: `${category} issue report`,
-    description: text.slice(0, 2000),
-    suggestedDepartment: departmentForCategory(category)?.name || defaultDepartmentNameForCategory(category),
-    analysisMode: 'rule-based',
+    summary: summary.slice(0, 300),
+    description: complaint.slice(0, 2000),
+    extractedLocation: null,
+    recommendedAction: `Assign to ${deptName || 'municipal'} field team for initial on-site verification.`,
+    confidence: null,
+    similarIssues,
     warning
   };
 }
 
+function providerUnavailableWarning(error, providerLabel) {
+  if (error?.code === 'NOT_CONFIGURED') {
+    return `${providerLabel} API key is not configured. AI analysis is unavailable; transparent basic fallback suggestions are shown instead.`;
+  }
+  if (error?.code === 'RATE_LIMITED' || error?.status === 429) {
+    return `${providerLabel} quota or rate limit reached. AI analysis is temporarily unavailable; basic fallback suggestions are shown instead.`;
+  }
+  if (error?.code === 'AUTH_ERROR' || error?.status === 401 || error?.status === 403) {
+    return `${providerLabel} rejected the API key or permissions. Check your backend key configuration; basic fallback suggestions are shown instead.`;
+  }
+  if (error?.code === 'MODEL_NOT_FOUND' || error?.status === 404) {
+    return `The configured ${providerLabel} model was not found. Check model configuration; basic fallback suggestions are shown instead.`;
+  }
+  if (error?.code === 'TIMEOUT') {
+    return `${providerLabel} timed out before completing analysis. Basic fallback suggestions are shown instead.`;
+  }
+  return `${providerLabel} is temporarily unavailable. Basic fallback suggestions are shown instead.`;
+}
+
 export function parseGeminiAnalysis(text) {
-  try {
-    const json = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
-    const result = responseSchema.safeParse(JSON.parse(json));
-    return result.success ? result.data : null;
-  } catch {
-    return null;
-  }
+  return parseStructuredJson(text, IssueAnalysisSchema);
 }
 
-function providerWarning(error) {
-  const status = Number(error?.status ?? error?.code);
-  if (status === 429) {
-    return 'Gemini rate limit reached; text-based rule suggestions are shown instead.';
-  }
-  if (status === 401 || status === 403) {
-    return 'Gemini rejected the API key or its permissions; check that the key is active and Gemini API access is enabled. Text-based rule suggestions are shown instead.';
-  }
-  if (status === 404) {
-    return 'The configured Gemini model was not found; check GEMINI_MODEL. Text-based rule suggestions are shown instead.';
-  }
-  return 'Gemini analysis was unavailable; text-based rule suggestions are shown instead.';
-}
+export async function analyzeCivicIssue({
+  description = '',
+  image = null,
+  latitude = null,
+  longitude = null,
+  providerOverride = null
+} = {}) {
+  const cfg = getActiveAiConfig();
+  const cleanDescription = redactPii(description || '');
+  const departments = db.prepare('SELECT id, name FROM departments ORDER BY id').all();
+  const departmentNames = departments.length
+    ? departments.map(d => d.name)
+    : CIVIC_CATEGORIES.map(c => defaultDepartmentNameForCategory(c)).filter(Boolean);
 
-export async function analyzeCivicIssue({ description, image }) {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    return ruleBasedResult(
-      description,
-      'Gemini is not configured; text-based rule suggestions are shown and the image was not analyzed.'
-    );
+  const ward = latitude != null && longitude != null ? nearestWard(latitude, longitude) : null;
+  const activeProvider = providerOverride || cfg.provider;
+  const cacheKey = hashInput([
+    PROMPT_VERSION,
+    activeProvider,
+    cfg.model,
+    cleanDescription,
+    ward?.name || '',
+    image?.buffer || ''
+  ]);
+
+  const cached = analysisCache.get(cacheKey);
+  if (cached) {
+    return { ...cached, cached: true };
   }
+
+  // Gather verified candidate issues (semantic + proximity) so AI cannot hallucinate IDs
+  const duplicateSearch = await findSemanticDuplicates({
+    description: cleanDescription,
+    latitude,
+    longitude,
+    limit: 5,
+    minSimilarity: 0.58
+  });
+
+  const candidateIds = new Set(duplicateSearch.matches.map(m => m.id));
+  const candidateRows = duplicateSearch.matches.length
+    ? db.prepare(`SELECT id, title, description, category, status FROM issues WHERE id IN (${duplicateSearch.matches.map(() => '?').join(',')})`)
+        .all(...duplicateSearch.matches.map(m => m.id))
+    : [];
+  const candidateMap = new Map(candidateRows.map(r => [r.id, r]));
+  const promptCandidates = duplicateSearch.matches.map(m => ({
+    ...m,
+    description: redactPii(candidateMap.get(m.id)?.description || '')
+  }));
+
   if (image?.mimeType === 'image/svg+xml') {
-    return ruleBasedResult(
+    return buildUnavailableFallback({
       description,
-      'Gemini cannot analyze SVG uploads; text-based rule suggestions are shown and the image was not analyzed.'
-    );
-  }
-
-  const prompt = `Analyze this civic issue report. Use the image when provided and the citizen description as context.
-Return only a JSON object with exactly these fields:
-{"category":"Pothole|Streetlight|Water Leak|Garbage|Drainage|Other","severity":"Low|Medium|High","severityExplanation":"short reason","title":"clear report title","description":"clear complaint, grounded only in supplied evidence"}
-Choose one exact category and severity value. Do not invent a location or facts not visible or stated. Keep title under 120 characters and description between 15 and 2000 characters.
-Citizen description: ${description || '(No text description provided.)'}`;
-  const parts = [{ text: prompt }];
-  if (image) {
-    parts.push({
-      inlineData: {
-        mimeType: image.mimeType,
-        data: image.buffer.toString('base64')
-      }
+      similarIssues: duplicateSearch.matches,
+      warning: 'SVG images cannot be analyzed by multimodal AI models; basic fallback suggestions are shown.'
     });
   }
+
+  const prompt = buildIssueAnalysisPrompt({
+    description: cleanDescription,
+    departmentNames,
+    wardContext: ward?.name || null,
+    candidateIssues: promptCandidates
+  });
 
   try {
-    const client = new GoogleGenAI({ apiKey });
-    const response = await client.models.generateContent({
-      model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
-      contents: [{ role: 'user', parts }],
-      config: { responseMimeType: 'application/json' }
+    const llmResult = await invokeLlm({
+      provider: providerOverride || undefined,
+      system: prompt.system,
+      messages: [{ role: 'user', content: prompt.user }],
+      image: image?.buffer ? image : null,
+      jsonMode: true,
+      maxTokens: 900,
+      temperature: 0.15
     });
-    const result = parseGeminiAnalysis(response.text || '');
-    if (!result) {
-      return ruleBasedResult(description, 'Gemini returned an invalid response; text-based rule suggestions are shown instead.');
+
+    const parsed = parseStructuredJson(llmResult.text, IssueAnalysisSchema);
+    if (!parsed) {
+      return buildUnavailableFallback({
+        description,
+        similarIssues: duplicateSearch.matches,
+        provider: llmResult.provider,
+        model: llmResult.model,
+        warning: `${cfg.providerLabel} returned a malformed structured response. Basic fallback suggestions are shown instead.`
+      });
     }
-    return {
-      ...result,
-      suggestedDepartment: departmentForCategory(result.category)?.name || defaultDepartmentNameForCategory(result.category),
-      analysisMode: 'gemini',
-      warning: null
+
+    // Ground department against official catalog
+    const matchedDept = departments.find(d => d.name.toLowerCase() === parsed.department.toLowerCase())
+      || departmentForCategory(parsed.category);
+    const verifiedDepartment = matchedDept?.name || defaultDepartmentNameForCategory(parsed.category);
+
+    // Filter similarIssueIds strictly to verified candidate IDs
+    const aiVerifiedIds = new Set(parsed.similarIssueIds.filter(id => candidateIds.has(id)));
+    const verifiedSimilar = duplicateSearch.matches.map(match => ({
+      ...match,
+      aiConfirmedSimilar: aiVerifiedIds.has(match.id)
+    }));
+
+    const output = {
+      aiAvailable: true,
+      analysisMode: 'ai',
+      provider: llmResult.provider,
+      model: llmResult.model,
+      category: parsed.category,
+      suggestedDepartment: verifiedDepartment,
+      department: verifiedDepartment,
+      severity: parsed.severity,
+      priority: parsed.priority,
+      severityExplanation: parsed.reasoning,
+      reasoning: parsed.reasoning,
+      title: parsed.title,
+      summary: parsed.summary,
+      description: parsed.description,
+      extractedLocation: parsed.extractedLocation || null,
+      recommendedAction: parsed.recommendedAction,
+      confidence: Number(parsed.confidence.toFixed(2)),
+      similarIssues: verifiedSimilar,
+      warning: null,
+      cached: false
     };
+
+    analysisCache.set(cacheKey, output);
+    return output;
   } catch (error) {
-    console.warn('Gemini issue analysis failed; using rule-based suggestions.', error?.message || error);
-    return ruleBasedResult(description, providerWarning(error));
+    console.warn(`AI analysis unavailable (${activeProvider}):`, redactSecrets(error?.message));
+    return buildUnavailableFallback({
+      description,
+      similarIssues: duplicateSearch.matches,
+      provider: activeProvider,
+      model: cfg.model,
+      warning: providerUnavailableWarning(error, cfg.providerLabel)
+    });
   }
+}
+
+/**
+ * Runs asynchronous AI enrichment & embedding generation after an issue is created
+ * without blocking the citizen's HTTP response.
+ */
+export function enqueueIssueEnrichment(issueId) {
+  setImmediate(async () => {
+    try {
+      const issue = db.prepare(`
+        SELECT i.*, w.name AS ward_name
+        FROM issues i
+        LEFT JOIN wards w ON w.id = i.ward_id
+        WHERE i.id = ?
+      `).get(issueId);
+      if (!issue) return;
+
+      await ensureIssueEmbedding(issue).catch(() => {});
+
+      if (issue.ai_status === 'completed') return;
+      const result = await analyzeCivicIssue({
+        description: `${issue.title}. ${issue.description}`,
+        latitude: issue.latitude,
+        longitude: issue.longitude
+      });
+
+      if (result.aiAvailable) {
+        db.prepare(`
+          UPDATE issues
+          SET ai_summary = ?, ai_severity = ?, ai_priority = ?, ai_recommended_action = ?,
+              ai_reasoning = ?, ai_confidence = ?, ai_provider = ?, ai_model = ?, ai_status = 'completed'
+          WHERE id = ?
+        `).run(
+          result.summary,
+          result.severity,
+          result.priority,
+          result.recommendedAction,
+          result.reasoning,
+          result.confidence,
+          result.provider,
+          result.model,
+          issueId
+        );
+      } else {
+        db.prepare("UPDATE issues SET ai_status = 'unavailable' WHERE id = ? AND ai_status = 'none'").run(issueId);
+      }
+    } catch (error) {
+      console.warn('Background AI enrichment failed:', redactSecrets(error?.message));
+    }
+  });
 }

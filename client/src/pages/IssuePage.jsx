@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import {
-  Check, CheckCircle2, ChevronRight, Clock3, LoaderCircle, MapPin, MessageCircle, Radio, Send, ThumbsUp, Vote
+  Bot, Check, CheckCircle2, ChevronRight, Clock3, LoaderCircle, MapPin, MessageCircle, Radio, Send, Sparkles, ThumbsUp, Vote
 } from 'lucide-react';
 import { api, imageUrl } from '../api';
 import { LocationMap } from '../components/MapPicker';
@@ -18,6 +18,7 @@ export function IssuePage() {
   const [body, setBody] = useState('');
   const [busy, setBusy] = useState(false);
   const [commentBusy, setCommentBusy] = useState(false);
+  const [enrichBusy, setEnrichBusy] = useState(false);
   const [now, setNow] = useState(Date.now());
 
   useEffect(() => {
@@ -58,6 +59,23 @@ export function IssuePage() {
     }
   };
 
+  const runAiEnrichment = async () => {
+    setEnrichBusy(true);
+    try {
+      const res = await api(`/issues/${id}/enrich`, { method: 'POST' });
+      if (res.analysis?.aiAvailable) {
+        notify('AI triage summary generated and saved.');
+        refresh();
+      } else {
+        notify(res.analysis?.warning || 'AI provider is unavailable.', 'error');
+      }
+    } catch (e) {
+      notify(e.message, 'error');
+    } finally {
+      setEnrichBusy(false);
+    }
+  };
+
   if (loading) return <div className="mx-auto max-w-6xl px-5 py-10"><Loading /></div>;
   if (error) return <div className="mx-auto max-w-6xl px-5 py-10"><ErrorState message={error} retry={refresh} /></div>;
 
@@ -66,6 +84,7 @@ export function IssuePage() {
   const age = Math.max(0, (now - createdTime) / 3600000);
   const isClosed = ['Resolved', 'Rejected'].includes(issue.status);
   const isCitizen = user?.role === 'citizen';
+  const canEnrich = user && ['official', 'admin'].includes(user.role);
 
   return (
     <div className="mx-auto max-w-[1180px] px-4 py-8 sm:px-7">
@@ -90,6 +109,7 @@ export function IssuePage() {
                 <StatusBadge status={issue.status} />
                 <Badge tone="teal">{issue.category}</Badge>
                 <SlaBadge state={issue.slaState} />
+                {issue.ai_priority && <Badge tone="amber">{issue.ai_priority}</Badge>}
               </div>
               <h1 className="mt-4 text-3xl font-extrabold tracking-tight text-navy-900 dark:text-white sm:text-4xl">
                 {issue.title}
@@ -145,8 +165,57 @@ export function IssuePage() {
             </div>
           </Card>
 
+          {issue.ai_status === 'completed' ? (
+            <Card className="mt-5 border-teal-200/80 bg-teal-50/40 p-5 dark:border-teal-900/50 dark:bg-teal-950/15 sm:p-6">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="flex items-center gap-2 text-base font-extrabold text-teal-950 dark:text-teal-100">
+                  <Bot size={18} className="text-teal-700 dark:text-teal-300" /> AI Triage Summary &amp; Recommendation
+                </h2>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge tone="teal">AI-generated suggestion</Badge>
+                  {issue.ai_provider && (
+                    <Badge tone="neutral">{issue.ai_provider.toUpperCase()} · {issue.ai_model}</Badge>
+                  )}
+                  {issue.ai_confidence != null && (
+                    <Badge tone="green">{Math.round(issue.ai_confidence * 100)}% confidence</Badge>
+                  )}
+                </div>
+              </div>
+              {issue.ai_summary && (
+                <p className="mt-3 text-sm leading-6 text-slate-700 dark:text-slate-200">{issue.ai_summary}</p>
+              )}
+              <div className="mt-4 grid gap-3 text-xs sm:grid-cols-2">
+                <div className="rounded-xl bg-white/80 p-3 dark:bg-slate-900/50">
+                  <p className="font-bold text-slate-500">Recommended action</p>
+                  <p className="mt-1 leading-5 text-slate-700 dark:text-slate-200">{issue.ai_recommended_action}</p>
+                </div>
+                <div className="rounded-xl bg-white/80 p-3 dark:bg-slate-900/50">
+                  <p className="font-bold text-slate-500">Severity ({issue.ai_severity}) &amp; reasoning</p>
+                  <p className="mt-1 leading-5 text-slate-700 dark:text-slate-200">{issue.ai_reasoning}</p>
+                </div>
+              </div>
+              <p className="mt-3 text-[11px] text-slate-500 dark:text-slate-400">
+                AI analysis assists triage only; verified official status updates appear in the Public response timeline below.
+              </p>
+            </Card>
+          ) : canEnrich ? (
+            <Card className="mt-5 flex flex-wrap items-center justify-between gap-3 p-5">
+              <div>
+                <p className="text-sm font-extrabold">AI triage summary not yet generated</p>
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">Run AI triage to summarize urgency and recommended field action.</p>
+              </div>
+              <Button variant="secondary" onClick={runAiEnrichment} disabled={enrichBusy}>
+                {enrichBusy ? <LoaderCircle className="animate-spin" size={15} /> : <Sparkles size={15} />}
+                {enrichBusy ? 'Analyzing…' : 'Analyze with AI'}
+              </Button>
+            </Card>
+          ) : null}
+
           <Card className="mt-5 p-5 sm:p-7">
-            <h2 className="text-lg font-extrabold">Public response timeline</h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-lg font-extrabold">Public response timeline</h2>
+              <Badge tone="green">Verified Official Record</Badge>
+            </div>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
               Every status change and departmental note stays attached to this report.
             </p>

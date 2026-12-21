@@ -41,6 +41,25 @@ if (dbPath !== ':memory:') {
 }
 db.exec(schema);
 
+// Safe column migrations for existing databases
+const issueColumns = new Set(db.pragma('table_info(issues)').map(c => c.name));
+const issueAiColumns = [
+  ['ai_summary', 'TEXT'],
+  ['ai_severity', 'TEXT'],
+  ['ai_priority', 'TEXT'],
+  ['ai_recommended_action', 'TEXT'],
+  ['ai_reasoning', 'TEXT'],
+  ['ai_confidence', 'REAL'],
+  ['ai_provider', 'TEXT'],
+  ['ai_model', 'TEXT'],
+  ['ai_status', "TEXT NOT NULL DEFAULT 'none'"]
+];
+for (const [col, definition] of issueAiColumns) {
+  if (!issueColumns.has(col)) {
+    db.exec(`ALTER TABLE issues ADD COLUMN ${col} ${definition}`);
+  }
+}
+
 const pointColumns = db.pragma('table_info(point_ledger)');
 if (!pointColumns.some(column => column.name === 'period')) {
   db.exec(`
@@ -62,7 +81,6 @@ if (!pointColumns.some(column => column.name === 'period')) {
   `);
 }
 
-// Ensure baseline municipal departments and wards exist even when started without running seed.js
 if (db.prepare('SELECT COUNT(*) AS n FROM departments').get().n === 0) {
   const insertDept = db.prepare('INSERT INTO departments (name, description) VALUES (?, ?)');
   DEFAULT_DEPARTMENTS.forEach(row => insertDept.run(...row));

@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { SOCKET_URL, api, getToken } from './api';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { CivicAssistant } from './components/CivicAssistant';
 import { DemoPanel } from './components/DemoPanel';
 import { Avatar, Loading, Toast, cls, formatDate } from './components/ui';
 import { Landing } from './pages/Landing';
@@ -334,6 +335,7 @@ function AppShell() {
         <p className="mt-1">Public issues deserve public answers.</p>
       </footer>
 
+      <CivicAssistant />
       <DemoPanel />
       <Toast />
     </div>

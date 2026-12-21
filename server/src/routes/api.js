@@ -10,7 +10,11 @@ import { db, uploadDir } from '../db/index.js';
 import { allow, authenticate, optionalAuthenticate, signToken } from '../middleware/auth.js';
 import { fail } from '../middleware/errors.js';
 import { award, CIVIC_CATEGORIES, departmentForCategory, hoursBetween, issueMetrics, nearestWard, SLA_HOURS, statusNotification } from '../services/civic.js';
-import { analyzeCivicIssue } from '../services/aiAnalysis.js';
+import { analyzeCivicIssue, enqueueIssueEnrichment } from '../services/aiAnalysis.js';
+import { runCivicChat } from '../services/ai/chatService.js';
+import { ensureIssueEmbedding, findSemanticDuplicates } from '../services/ai/embeddings.js';
+import { generateAdminInsights } from '../services/ai/insightsService.js';
+import { getActiveAiConfig } from '../services/ai/providers/providerFactory.js';
 
 export const router = Router();
 const categories = CIVIC_CATEGORIES;
@@ -106,13 +110,13 @@ const authLimiter = rateLimit({
   skip: isTestEnv,
   message: { error: { code: 'RATE_LIMITED', message: 'Too many authentication attempts. Please wait a few minutes.' } }
 });
-const analysisLimiter = rateLimit({
+const aiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 25,
+  limit: 40,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   skip: isTestEnv,
-  message: { error: { code: 'RATE_LIMITED', message: 'Too many AI analysis requests. Please wait a moment.' } }
+  message: { error: { code: 'RATE_LIMITED', message: 'Too many AI requests. Please wait a moment.' } }
 });
 
 const parse = (schema, value) => schema.parse(value);
@@ -167,6 +171,31 @@ router.get('/meta', (_req, res) => res.json({
   wards: db.prepare('SELECT * FROM wards ORDER BY id').all(),
   departments: db.prepare('SELECT * FROM departments ORDER BY id').all()
 }));
+
+router.get('/ai/status', (_req, res) => {
+  res.json({ ai: getActiveAiConfig() });
+});
+
+router.post('/ai/chat', aiLimiter, optionalAuthenticate, async (req, res, next) => {
+  try {
+    const input = parse(z.object({
+      message: z.string().trim().min(2).max(1000),
+      history: z.array(z.object({
+        role: z.enum(['user', 'assistant']),
+        content: z.string().trim().min(1).max(1500)
+      })).max(10).optional().default([])
+    }), req.body);
+
+    const response = await runCivicChat({
+      message: input.message,
+      history: input.history,
+      user: req.auth || null
+    });
+    res.json(response);
+  } catch (error) {
+    next(error);
+  }
+});
 
 const SORT_CLAUSES = {
   newest: 'i.created_at DESC',
@@ -229,18 +258,47 @@ router.get('/issues/nearby', (req, res) => {
   res.json({ issues: nearby });
 });
 
-router.post('/issues/analyze', analysisLimiter, authenticate, allow('citizen'), analysisUpload.single('photo'), async (req, res, next) => {
+router.post('/issues/similar', aiLimiter, authenticate, async (req, res, next) => {
+  try {
+    const input = parse(z.object({
+      title: z.string().trim().max(120).optional().default(''),
+      description: z.string().trim().max(2000).optional().default(''),
+      category: z.enum(categories).optional(),
+      latitude: z.coerce.number().min(-90).max(90).optional(),
+      longitude: z.coerce.number().min(-180).max(180).optional()
+    }), req.body);
+
+    const result = await findSemanticDuplicates({
+      title: input.title,
+      description: input.description,
+      category: input.category,
+      latitude: input.latitude ?? null,
+      longitude: input.longitude ?? null,
+      limit: 5,
+      minSimilarity: 0.58
+    });
+    res.json(result);
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/issues/analyze', aiLimiter, authenticate, allow('citizen'), analysisUpload.single('photo'), async (req, res, next) => {
   try {
     assertValidUploadedImage(req.file);
     const input = parse(z.object({
-      description: z.string().trim().max(2000).optional().default('')
+      description: z.string().trim().max(2000).optional().default(''),
+      latitude: z.coerce.number().min(-90).max(90).optional(),
+      longitude: z.coerce.number().min(-180).max(180).optional()
     }), req.body);
     if (!input.description && !req.file) {
       throw fail(400, 'ANALYSIS_INPUT_REQUIRED', 'Add a description or issue photo to analyze.');
     }
     const analysis = await analyzeCivicIssue({
       description: input.description,
-      image: req.file ? { buffer: req.file.buffer, mimeType: req.file.mimetype } : null
+      image: req.file ? { buffer: req.file.buffer, mimeType: req.file.mimetype } : null,
+      latitude: input.latitude ?? null,
+      longitude: input.longitude ?? null
     });
     res.json({ analysis });
   } catch (error) {
@@ -255,14 +313,32 @@ router.post('/issues', authenticate, allow('citizen'), upload.single('photo'), (
     description: z.string().trim().min(15).max(2000),
     category: z.enum(categories),
     latitude: z.coerce.number().min(-90).max(90),
-    longitude: z.coerce.number().min(-180).max(180)
+    longitude: z.coerce.number().min(-180).max(180),
+    aiSummary: z.string().trim().max(300).optional(),
+    aiSeverity: z.enum(['Low', 'Medium', 'High', 'Critical']).optional(),
+    aiPriority: z.enum(['P1-Urgent', 'P2-High', 'P3-Standard', 'P4-Low']).optional(),
+    aiRecommendedAction: z.string().trim().max(400).optional(),
+    aiReasoning: z.string().trim().max(500).optional(),
+    aiConfidence: z.coerce.number().min(0).max(1).optional(),
+    aiProvider: z.string().trim().max(40).optional(),
+    aiModel: z.string().trim().max(80).optional(),
+    aiStatus: z.enum(['completed', 'fallback', 'none']).optional()
   }), req.body);
+
   const ward = nearestWard(input.latitude, input.longitude);
   const department = departmentForCategory(input.category);
   const nowIso = new Date().toISOString();
+  const hasAiEnrichment = input.aiStatus === 'completed' && input.aiSummary;
+
   const tx = db.transaction(() => {
-    const created = db.prepare(`INSERT INTO issues (reporter_id,title,description,category,photo_path,latitude,longitude,department_id,ward_id,created_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?)`).run(
+    const created = db.prepare(`
+      INSERT INTO issues (
+        reporter_id, title, description, category, photo_path, latitude, longitude,
+        department_id, ward_id,
+        ai_summary, ai_severity, ai_priority, ai_recommended_action, ai_reasoning,
+        ai_confidence, ai_provider, ai_model, ai_status, created_at
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run(
       req.auth.id,
       input.title,
       input.description,
@@ -272,6 +348,15 @@ router.post('/issues', authenticate, allow('citizen'), upload.single('photo'), (
       input.longitude,
       department?.id || null,
       ward?.id || null,
+      hasAiEnrichment ? input.aiSummary : null,
+      hasAiEnrichment ? (input.aiSeverity || null) : null,
+      hasAiEnrichment ? (input.aiPriority || null) : null,
+      hasAiEnrichment ? (input.aiRecommendedAction || null) : null,
+      hasAiEnrichment ? (input.aiReasoning || null) : null,
+      hasAiEnrichment ? (input.aiConfidence ?? null) : null,
+      hasAiEnrichment ? (input.aiProvider || null) : null,
+      hasAiEnrichment ? (input.aiModel || null) : null,
+      hasAiEnrichment ? 'completed' : 'pending',
       nowIso
     );
     const issueId = Number(created.lastInsertRowid);
@@ -280,8 +365,52 @@ router.post('/issues', authenticate, allow('citizen'), upload.single('photo'), (
     award(req.auth.id, issueId, 'report', 10);
     return issueId;
   });
+
   const id = tx();
+  if (!hasAiEnrichment) {
+    enqueueIssueEnrichment(id);
+  } else {
+    const createdIssue = db.prepare('SELECT i.*, w.name AS ward_name FROM issues i LEFT JOIN wards w ON w.id = i.ward_id WHERE i.id = ?').get(id);
+    setImmediate(() => ensureIssueEmbedding(createdIssue).catch(() => {}));
+  }
   res.status(201).json({ issue: loadIssueWithMetrics(id) });
+});
+
+router.post('/issues/:id/enrich', aiLimiter, authenticate, allow('official', 'admin'), async (req, res, next) => {
+  try {
+    const id = positiveId(req.params.id);
+    const issue = db.prepare('SELECT * FROM issues WHERE id = ?').get(id);
+    if (!issue) throw fail(404, 'ISSUE_NOT_FOUND', 'This report could not be found.');
+
+    const result = await analyzeCivicIssue({
+      description: `${issue.title}. ${issue.description}`,
+      latitude: issue.latitude,
+      longitude: issue.longitude
+    });
+
+    if (result.aiAvailable) {
+      db.prepare(`
+        UPDATE issues
+        SET ai_summary = ?, ai_severity = ?, ai_priority = ?, ai_recommended_action = ?,
+            ai_reasoning = ?, ai_confidence = ?, ai_provider = ?, ai_model = ?, ai_status = 'completed'
+        WHERE id = ?
+      `).run(
+        result.summary,
+        result.severity,
+        result.priority,
+        result.recommendedAction,
+        result.reasoning,
+        result.confidence,
+        result.provider,
+        result.model,
+        id
+      );
+    }
+
+    res.json({ issue: loadIssueWithMetrics(id), analysis: result });
+  } catch (error) {
+    next(error);
+  }
 });
 
 router.get('/issues/:id', optionalAuthenticate, (req, res) => {
@@ -489,6 +618,23 @@ router.get('/profile', authenticate, (req, res) => {
     : points >= 50 ? ['Neighbourhood Hero', 'Active Citizen', 'Newcomer']
       : points >= 20 ? ['Active Citizen', 'Newcomer'] : ['Newcomer'];
   res.json({ user, points, reports, resolved, badges });
+});
+
+router.get('/official/insights', aiLimiter, authenticate, allow('official', 'admin'), async (req, res, next) => {
+  try {
+    const query = parse(z.object({
+      departmentId: z.coerce.number().int().positive().optional(),
+      refresh: z.enum(['true', 'false']).optional()
+    }), req.query);
+    const deptId = req.auth.role === 'admin' ? (query.departmentId || null) : req.auth.department_id;
+    const result = await generateAdminInsights({
+      departmentId: deptId,
+      forceRefresh: query.refresh === 'true'
+    });
+    res.json(result);
+  } catch (error) {
+    next(error);
+  }
 });
 
 router.get('/official/queue', authenticate, allow('official', 'admin'), (req, res) => {

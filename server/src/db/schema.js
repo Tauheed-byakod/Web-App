@@ -34,9 +34,34 @@ CREATE TABLE IF NOT EXISTS issues (
   priority_score INTEGER NOT NULL DEFAULT 0,
   department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL,
   ward_id INTEGER REFERENCES wards(id) ON DELETE SET NULL,
+  ai_summary TEXT,
+  ai_severity TEXT,
+  ai_priority TEXT,
+  ai_recommended_action TEXT,
+  ai_reasoning TEXT,
+  ai_confidence REAL,
+  ai_provider TEXT,
+  ai_model TEXT,
+  ai_status TEXT NOT NULL DEFAULT 'none',
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   acknowledged_at TEXT,
   resolved_at TEXT
+);
+CREATE TABLE IF NOT EXISTS issue_embeddings (
+  issue_id INTEGER PRIMARY KEY REFERENCES issues(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  dimensions INTEGER NOT NULL,
+  vector_json TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE TABLE IF NOT EXISTS ai_insights_cache (
+  scope_key TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE TABLE IF NOT EXISTS issue_events (
   id INTEGER PRIMARY KEY,

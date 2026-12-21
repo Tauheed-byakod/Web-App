@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowRight, LoaderCircle, MapPin, Send, Sparkles, Trash2 } from 'lucide-react';
+import { ArrowRight, Bot, LoaderCircle, MapPin, Send, Sparkles, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import { LocationMap } from '../components/MapPicker';
 import { Badge, Button, Card, Field, PageTitle, categories } from '../components/ui';
@@ -30,6 +30,7 @@ export function ReportPage() {
   const [photo, setPhoto] = useState(null);
   const [preview, setPreview] = useState('');
   const [nearby, setNearby] = useState([]);
+  const [semanticMatches, setSemanticMatches] = useState({ mode: 'none', matches: [] });
   const [submitting, setSubmitting] = useState(false);
   const [locating, setLocating] = useState(false);
   const [error, setError] = useState('');
@@ -57,6 +58,36 @@ export function ReportPage() {
       });
     return () => { active = false; };
   }, [form.latitude, form.longitude, form.category]);
+
+  // Semantic duplicate check (debounced as citizen types a complaint)
+  useEffect(() => {
+    const text = `${form.title} ${form.description}`.trim();
+    if (text.length < 18) {
+      setSemanticMatches({ mode: 'none', matches: [] });
+      return;
+    }
+    let active = true;
+    const timer = window.setTimeout(() => {
+      api('/issues/similar', {
+        method: 'POST',
+        body: {
+          title: form.title,
+          description: form.description,
+          category: form.category,
+          latitude: form.latitude,
+          longitude: form.longitude
+        }
+      })
+        .then(res => {
+          if (active) setSemanticMatches(res);
+        })
+        .catch(() => {});
+    }, 650);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [form.title, form.description, form.category, form.latitude, form.longitude]);
 
   const pickLocation = ([latitude, longitude]) => setForm(current => ({ ...current, latitude, longitude }));
 
@@ -114,6 +145,8 @@ export function ReportPage() {
     setError('');
     const body = new FormData();
     body.append('description', form.description);
+    body.append('latitude', String(form.latitude));
+    body.append('longitude', String(form.longitude));
     if (photo) body.append('photo', photo);
     setAnalyzing(true);
     try {
@@ -138,6 +171,19 @@ export function ReportPage() {
     const body = new FormData();
     Object.entries(form).forEach(([key, value]) => body.append(key, String(value)));
     if (photo) body.append('photo', photo);
+
+    if (analysis?.aiAvailable) {
+      body.append('aiStatus', 'completed');
+      if (analysis.summary) body.append('aiSummary', analysis.summary);
+      if (analysis.severity) body.append('aiSeverity', analysis.severity);
+      if (analysis.priority) body.append('aiPriority', analysis.priority);
+      if (analysis.recommendedAction) body.append('aiRecommendedAction', analysis.recommendedAction);
+      if (analysis.reasoning) body.append('aiReasoning', analysis.reasoning);
+      if (analysis.confidence != null) body.append('aiConfidence', String(analysis.confidence));
+      if (analysis.provider) body.append('aiProvider', analysis.provider);
+      if (analysis.model) body.append('aiModel', analysis.model);
+    }
+
     setSubmitting(true);
     try {
       const result = await api('/issues', { method: 'POST', body });
@@ -149,6 +195,18 @@ export function ReportPage() {
       setSubmitting(false);
     }
   };
+
+  const combinedSimilar = (() => {
+    const map = new Map();
+    for (const item of analysis?.similarIssues || []) map.set(item.id, item);
+    for (const item of semanticMatches.matches || []) {
+      if (!map.has(item.id)) map.set(item.id, item);
+    }
+    for (const item of nearby || []) {
+      if (!map.has(item.id)) map.set(item.id, { ...item, matchType: 'proximity' });
+    }
+    return [...map.values()].slice(0, 4);
+  })();
 
   return (
     <div className="mx-auto max-w-[1120px] px-4 py-8 sm:px-7">
@@ -234,43 +292,68 @@ export function ReportPage() {
               disabled={analyzing || (!form.description.trim() && !photo)}
             >
               {analyzing ? <LoaderCircle className="animate-spin" size={16} /> : <Sparkles size={15} />}
-              {analyzing ? 'Analyzing issue…' : 'AI Analyse Issue'}
+              {analyzing ? 'Running AI triage…' : 'AI Analyse Issue'}
             </Button>
-            {analyzing && <p role="status" className="mt-2 text-xs text-slate-500">Checking the description and photo…</p>}
+            {analyzing && <p role="status" className="mt-2 text-xs text-slate-500">Analyzing complaint text, photo, ward context, and similar reports…</p>}
           </div>
 
           {analysis && (
             <div className="mb-5 rounded-xl border border-teal-200 bg-teal-50/70 p-4 text-sm dark:border-teal-900/60 dark:bg-teal-950/20">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="font-extrabold text-teal-950 dark:text-teal-100">Issue analysis</h3>
-                <Badge tone={analysis.analysisMode === 'gemini' ? 'teal' : 'neutral'}>
-                  {analysis.analysisMode === 'gemini' ? 'Gemini AI' : 'Rule-based'}
-                </Badge>
+                <h3 className="flex items-center gap-1.5 font-extrabold text-teal-950 dark:text-teal-100">
+                  <Bot size={16} /> {analysis.aiAvailable ? 'AI Triage Analysis' : 'Basic Fallback Analysis'}
+                </h3>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge tone={analysis.aiAvailable ? 'teal' : 'amber'}>
+                    {analysis.aiAvailable ? `${analysis.provider?.toUpperCase()} · ${analysis.model}` : 'AI Unavailable · Fallback'}
+                  </Badge>
+                  {analysis.confidence != null && (
+                    <Badge tone="green">{Math.round(analysis.confidence * 100)}% confidence</Badge>
+                  )}
+                </div>
               </div>
+
+              {analysis.summary && (
+                <p className="mt-3 rounded-lg bg-white/70 p-2.5 text-xs font-medium leading-5 text-slate-700 dark:bg-slate-900/50 dark:text-slate-200">
+                  {analysis.summary}
+                </p>
+              )}
+
               <dl className="mt-3 grid gap-2 text-xs sm:grid-cols-2">
                 <div>
                   <dt className="font-bold text-slate-500 dark:text-slate-400">Detected category</dt>
                   <dd className="mt-0.5 font-semibold">{analysis.category}</dd>
                 </div>
                 <div>
-                  <dt className="font-bold text-slate-500 dark:text-slate-400">Severity</dt>
-                  <dd className="mt-0.5 font-semibold">{analysis.severity}</dd>
+                  <dt className="font-bold text-slate-500 dark:text-slate-400">Severity &amp; priority</dt>
+                  <dd className="mt-0.5 font-semibold">{analysis.severity} · {analysis.priority}</dd>
                 </div>
                 <div>
                   <dt className="font-bold text-slate-500 dark:text-slate-400">Suggested department</dt>
-                  <dd className="mt-0.5 font-semibold">{analysis.suggestedDepartment || 'Not available in the department catalog'}</dd>
+                  <dd className="mt-0.5 font-semibold">{analysis.suggestedDepartment || 'Not available in catalog'}</dd>
                 </div>
-                <div>
-                  <dt className="font-bold text-slate-500 dark:text-slate-400">Severity reason</dt>
-                  <dd className="mt-0.5">{analysis.severityExplanation}</dd>
-                </div>
+                {analysis.extractedLocation && (
+                  <div>
+                    <dt className="font-bold text-slate-500 dark:text-slate-400">Extracted landmark</dt>
+                    <dd className="mt-0.5 font-semibold">{analysis.extractedLocation}</dd>
+                  </div>
+                )}
               </dl>
-              <p className="mt-3 text-xs font-bold text-slate-600 dark:text-slate-300">
-                Suggested complaint (editable in the fields above)
-              </p>
-              <p className="mt-1 whitespace-pre-line text-xs leading-5">{analysis.description}</p>
+
+              {analysis.recommendedAction && (
+                <div className="mt-3 text-xs">
+                  <p className="font-bold text-slate-600 dark:text-slate-300">Recommended municipal action (AI suggestion)</p>
+                  <p className="mt-0.5 leading-5 text-slate-600 dark:text-slate-300">{analysis.recommendedAction}</p>
+                </div>
+              )}
+
+              <div className="mt-3 text-xs">
+                <p className="font-bold text-slate-600 dark:text-slate-300">Reasoning</p>
+                <p className="mt-0.5 leading-5 text-slate-600 dark:text-slate-300">{analysis.reasoning}</p>
+              </div>
+
               {analysis.warning && (
-                <p className="mt-3 rounded-lg bg-amber-100/70 p-2 text-xs leading-5 text-amber-950 dark:bg-amber-950/40 dark:text-amber-100">
+                <p className="mt-3 rounded-lg bg-amber-100/70 p-2.5 text-xs leading-5 text-amber-950 dark:bg-amber-950/40 dark:text-amber-100">
                   {analysis.warning}
                 </p>
               )}
@@ -313,27 +396,36 @@ export function ReportPage() {
             </div>
           </Card>
 
-          {nearby.length > 0 && (
+          {combinedSimilar.length > 0 && (
             <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 dark:border-amber-900/50 dark:bg-amber-900/10">
               <div className="flex gap-3">
                 <Sparkles size={18} className="mt-0.5 shrink-0 text-amber-700 dark:text-amber-300" />
                 <div className="min-w-0 flex-1">
-                  <h3 className="text-sm font-extrabold text-amber-950 dark:text-amber-100">
-                    There’s already a report nearby
-                  </h3>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-extrabold text-amber-950 dark:text-amber-100">
+                      Similar open reports detected
+                    </h3>
+                    <Badge tone={semanticMatches.mode === 'embedding' ? 'teal' : 'amber'}>
+                      {semanticMatches.mode === 'embedding' ? 'Semantic AI Match' : 'Proximity Check'}
+                    </Badge>
+                  </div>
                   <p className="mt-1 text-xs leading-5 text-amber-900/80 dark:text-amber-200/80">
-                    Within 100 m and the same category. Upvoting the existing report helps the city see local demand.
+                    Supporting an existing report helps officials prioritize faster without creating duplicate tickets.
                   </p>
                   <div className="mt-3 space-y-2">
-                    {nearby.slice(0, 3).map(issue => (
+                    {combinedSimilar.map(issue => (
                       <Link
                         key={issue.id}
                         to={`/issues/${issue.id}`}
-                        className="flex items-center justify-between rounded-xl bg-white/70 p-3 text-xs font-bold text-slate-800 hover:bg-white dark:bg-slate-900/50 dark:text-slate-200 dark:hover:bg-slate-900"
+                        className="flex items-center justify-between gap-2 rounded-xl bg-white/75 p-3 text-xs font-bold text-slate-800 hover:bg-white dark:bg-slate-900/50 dark:text-slate-200 dark:hover:bg-slate-900"
                       >
                         <span className="truncate">{issue.title}</span>
-                        <span className="ml-3 shrink-0 text-amber-800 dark:text-amber-300">
-                          {issue.distanceMeters} m <ArrowRight className="inline" size={12} />
+                        <span className="flex shrink-0 items-center gap-1.5 text-amber-800 dark:text-amber-300">
+                          {issue.similarityPercent != null && (
+                            <Badge tone="teal" className="!px-1.5 !py-0.5 !text-[10px]">{issue.similarityPercent}%</Badge>
+                          )}
+                          {issue.distanceMeters != null && `${issue.distanceMeters} m`}
+                          <ArrowRight className="inline" size={12} />
                         </span>
                       </Link>
                     ))}

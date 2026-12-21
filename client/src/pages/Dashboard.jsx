@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Activity, ArrowRight, CheckCircle2, Clock3, Flag, LoaderCircle, Plus, Search, Vote } from 'lucide-react';
+import { Activity, ArrowRight, Bot, CheckCircle2, Clock3, Flag, LoaderCircle, Plus, RefreshCw, Search, Sparkles, Vote } from 'lucide-react';
 import { api } from '../api';
 import { IssueCard } from '../components/IssueCard';
 import {
@@ -73,6 +73,124 @@ function CitizenDashboard() {
         </Card>
       </div>
     </div>
+  );
+}
+
+function AiInsightsCard({ admin, departmentId }) {
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  const load = useCallback(async (forceRefresh = false) => {
+    setLoading(true);
+    setError('');
+    const query = new URLSearchParams();
+    if (admin && departmentId) query.set('departmentId', departmentId);
+    if (forceRefresh) query.set('refresh', 'true');
+    try {
+      setData(await api(`/official/insights${query.toString() ? `?${query}` : ''}`));
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
+  }, [admin, departmentId]);
+
+  useEffect(() => {
+    load(false);
+  }, [load]);
+
+  return (
+    <Card className="mt-6 border-teal-200/80 p-5 dark:border-teal-900/50">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <span className="grid h-9 w-9 place-items-center rounded-xl bg-teal-50 text-teal-700 dark:bg-teal-950/60 dark:text-teal-300">
+            <Bot size={18} />
+          </span>
+          <div>
+            <h2 className="font-extrabold">AI Operational &amp; Trend Insights</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Recurring civic patterns and SLA bottleneck recommendations across open complaints
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {data && (
+            <Badge tone={data.aiAvailable ? 'teal' : 'amber'}>
+              {data.aiAvailable
+                ? `AI · ${data.provider?.toUpperCase()} (${data.model})${data.cached ? ' · cached' : ''}`
+                : 'AI Insights Unavailable'}
+            </Badge>
+          )}
+          <Button variant="secondary" className="!py-1.5 !px-3 text-xs" onClick={() => load(true)} disabled={loading}>
+            {loading ? <LoaderCircle className="animate-spin" size={13} /> : <RefreshCw size={13} />}
+            Refresh
+          </Button>
+        </div>
+      </div>
+
+      {loading ? (
+        <div className="mt-4"><Loading label="Generating AI insights…" /></div>
+      ) : error ? (
+        <div className="mt-4"><ErrorState message={error} retry={() => load(false)} /></div>
+      ) : data?.aiAvailable && data.insights ? (
+        <div className="mt-4 space-y-4">
+          <div className="rounded-xl bg-teal-50/70 p-4 dark:bg-teal-950/20">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-sm font-extrabold text-teal-950 dark:text-teal-100">{data.insights.headline}</p>
+              <Badge tone="green">{Math.round(data.insights.confidence * 100)}% confidence</Badge>
+            </div>
+            <p className="mt-1.5 text-xs leading-5 text-slate-600 dark:text-slate-300">{data.insights.slaRiskSummary}</p>
+          </div>
+
+          <div className="grid gap-4 lg:grid-cols-2">
+            <div>
+              <h3 className="mb-2 text-xs font-extrabold uppercase tracking-wider text-slate-400">Recurring Civic Patterns</h3>
+              <div className="space-y-2">
+                {data.insights.recurringPatterns.map((p, idx) => (
+                  <div key={idx} className="rounded-xl border border-slate-100 p-3 dark:border-slate-800">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold">{p.pattern}</span>
+                      <Badge tone={p.severity === 'Critical' || p.severity === 'High' ? 'red' : 'amber'}>{p.severity}</Badge>
+                    </div>
+                    <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                      Area: {p.affectedArea} · {p.evidenceCount} matching reports
+                    </p>
+                    <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">{p.recommendation}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <h3 className="mb-2 text-xs font-extrabold uppercase tracking-wider text-slate-400">Department Recommendations</h3>
+              <div className="space-y-2">
+                {data.insights.departmentRecommendations.map((rec, idx) => (
+                  <div key={idx} className="rounded-xl border border-slate-100 p-3 dark:border-slate-800">
+                    <p className="text-xs font-extrabold text-teal-700 dark:text-teal-300">{rec.department}</p>
+                    <p className="mt-1 text-xs font-semibold">{rec.action}</p>
+                    <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">{rec.rationale}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50/70 p-4 text-xs text-amber-950 dark:border-amber-900/50 dark:bg-amber-950/20 dark:text-amber-100">
+          <p className="font-bold">{data?.warning}</p>
+          {data?.metrics?.byCategory?.length > 0 && (
+            <div className="mt-3 flex flex-wrap gap-2">
+              {data.metrics.byCategory.map(cat => (
+                <Badge key={cat.category} tone="neutral">
+                  {cat.category}: {cat.open} open ({cat.overdue} overdue)
+                </Badge>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </Card>
   );
 }
 
@@ -186,6 +304,8 @@ function OfficialDashboard({ admin }) {
         <StatCard icon={Vote} label="Community priority votes" value={counts.votes} accent="amber" />
       </div>
 
+      <AiInsightsCard admin={admin} departmentId={departmentId} />
+
       {admin && <AdminCatalog meta={meta} refresh={refresh} notify={notify} />}
 
       <Card className="mt-6 overflow-hidden">
@@ -247,11 +367,16 @@ function OfficialDashboard({ admin }) {
                       <StatusBadge status={issue.status} />
                       <Badge tone="teal">{issue.category}</Badge>
                       <SlaBadge state={issue.slaState} />
+                      {issue.ai_priority && (
+                        <Badge tone="amber"><Sparkles size={10} /> {issue.ai_priority}</Badge>
+                      )}
                     </div>
                     <Link to={`/issues/${issue.id}`} className="mt-2 block font-extrabold hover:text-teal-700 dark:hover:text-teal-300">
                       {issue.title}
                     </Link>
-                    <p className="mt-1 line-clamp-2 text-xs text-slate-500 dark:text-slate-400">{issue.description}</p>
+                    <p className="mt-1 line-clamp-2 text-xs text-slate-500 dark:text-slate-400">
+                      {issue.ai_summary ? `AI summary: ${issue.ai_summary}` : issue.description}
+                    </p>
                     <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-[10px] font-semibold text-slate-400">
                       <span>{issue.ward_name}</span>
                       <span>{issue.reporter_name}</span>

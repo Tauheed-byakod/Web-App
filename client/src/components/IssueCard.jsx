@@ -1,6 +1,6 @@
 import { Link } from 'react-router-dom';
 import { Flag, MapPin, MessageCircle, ThumbsUp, Vote } from 'lucide-react';
-import { SlaBadge, StatusBadge, categoryIcon, cls, formatDate } from './ui';
+import { Badge, SlaBadge, StatusBadge, categoryIcon, cls, formatDate } from './ui';
 
 export function IssueCard({ issue, compact = false }) {
   const Icon = categoryIcon[issue.category] || Flag;
@@ -17,6 +17,7 @@ export function IssueCard({ issue, compact = false }) {
           <StatusBadge status={issue.status} />
           <span className="text-[11px] font-semibold text-slate-400">{issue.category}</span>
           {issue.slaState && <SlaBadge state={issue.slaState} />}
+          {!compact && issue.ai_priority && <Badge tone="amber">{issue.ai_priority}</Badge>}
         </div>
         <h3 className={cls(
           'mt-2 truncate font-extrabold text-navy-900 group-hover:text-teal-700 dark:text-white dark:group-hover:text-teal-300',
