@@ -1,9 +1,24 @@
 import dotenv from 'dotenv';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-dotenv.config({ path: path.resolve(here, '..', '.env') });
+export const serverDir = path.resolve(here, '..');
+export const serverEnvPath = path.join(serverDir, '.env');
+export const rootEnvPath = path.resolve(serverDir, '..', '.env');
+
+if (fs.existsSync(serverEnvPath)) {
+  dotenv.config({ path: serverEnvPath });
+}
+if (fs.existsSync(rootEnvPath)) {
+  dotenv.config({ path: rootEnvPath });
+}
+
+// Allow GOOGLE_API_KEY alias when GEMINI_API_KEY is unset
+if (!process.env.GEMINI_API_KEY?.trim() && process.env.GOOGLE_API_KEY?.trim()) {
+  process.env.GEMINI_API_KEY = process.env.GOOGLE_API_KEY.trim();
+}
 
 const INSECURE_DEFAULTS = new Set([
   'replace-this-with-a-long-random-secret',
