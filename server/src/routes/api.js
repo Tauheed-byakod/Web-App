@@ -14,7 +14,7 @@ import { analyzeCivicIssue, enqueueIssueEnrichment } from '../services/aiAnalysi
 import { runCivicChat } from '../services/ai/chatService.js';
 import { ensureIssueEmbedding, findSemanticDuplicates } from '../services/ai/embeddings.js';
 import { generateAdminInsights } from '../services/ai/insightsService.js';
-import { getActiveAiConfig } from '../services/ai/providers/providerFactory.js';
+import { getActiveAiConfig, probeAiProvider } from '../services/ai/providers/providerFactory.js';
 
 export const router = Router();
 const categories = CIVIC_CATEGORIES;
@@ -172,8 +172,15 @@ router.get('/meta', (_req, res) => res.json({
   departments: db.prepare('SELECT * FROM departments ORDER BY id').all()
 }));
 
-router.get('/ai/status', (_req, res) => {
-  res.json({ ai: getActiveAiConfig() });
+router.get('/ai/status', async (req, res, next) => {
+  try {
+    const verify = req.query.probe === 'true' || req.query.verify === 'true';
+    const force = req.query.force === 'true';
+    const ai = verify ? await probeAiProvider({ force }) : getActiveAiConfig();
+    res.json({ ai });
+  } catch (error) {
+    next(error);
+  }
 });
 
 router.post('/ai/chat', aiLimiter, optionalAuthenticate, async (req, res, next) => {

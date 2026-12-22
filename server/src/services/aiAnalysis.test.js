@@ -239,28 +239,53 @@ test('Provider switching supports OpenAI GPT and Anthropic Claude via env config
   }
 });
 
-test('Gemini auth failures and malformed responses fall back cleanly without leaking secrets', async () => {
+test('Gemini auth, unavailable model, and quota failures return categorized UNAVAILABLE/FALLBACK states without leaking secrets', async () => {
   const snap = {
     AI_PROVIDER: process.env.AI_PROVIDER,
     GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    GEMINI_MODEL: process.env.GEMINI_MODEL,
     AI_MAX_RETRIES: process.env.AI_MAX_RETRIES
   };
   process.env.AI_PROVIDER = 'gemini';
   process.env.GEMINI_API_KEY = 'AIzaTestInvalidKeyForAuthTest1234567890';
   process.env.AI_MAX_RETRIES = '0';
-  clearAnalysisCache();
 
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response(JSON.stringify({ error: { message: 'forbidden' } }), {
-    status: 403,
-    headers: { 'Content-Type': 'application/json' }
-  });
-
   try {
-    const result = await analyzeCivicIssue({ description: 'There is a broken streetlight beside the road.' });
-    assert.equal(result.aiAvailable, false);
-    assert.equal(result.analysisMode, 'fallback');
-    assert.match(result.warning, /rejected the API key or permissions/i);
+    // 403 Invalid Key / Permissions
+    clearAnalysisCache();
+    globalThis.fetch = async () => new Response(JSON.stringify({ error: { message: 'forbidden' } }), {
+      status: 403,
+      headers: { 'Content-Type': 'application/json' }
+    });
+    const authRes = await analyzeCivicIssue({ description: 'There is a broken streetlight beside the road.' });
+    assert.equal(authRes.aiAvailable, false);
+    assert.equal(authRes.status, 'FALLBACK');
+    assert.equal(authRes.errorCode, 'AUTH_ERROR');
+    assert.match(authRes.warning, /rejected the API key or permissions/i);
+
+    // 404 Unavailable Model
+    clearAnalysisCache();
+    process.env.GEMINI_MODEL = 'gemini-nonexistent-model';
+    globalThis.fetch = async () => new Response(JSON.stringify({ error: { code: 404, message: 'models/gemini-nonexistent-model is not found' } }), {
+      status: 404,
+      headers: { 'Content-Type': 'application/json' }
+    });
+    const modelRes = await analyzeCivicIssue({ description: 'There is a broken streetlight beside the road.' });
+    assert.equal(modelRes.aiAvailable, false);
+    assert.equal(modelRes.errorCode, 'MODEL_NOT_FOUND');
+    assert.match(modelRes.warning, /model is unavailable or unsupported/i);
+
+    // 429 Quota / Rate Limited
+    clearAnalysisCache();
+    globalThis.fetch = async () => new Response(JSON.stringify({ error: { code: 429, message: 'Resource exhausted' } }), {
+      status: 429,
+      headers: { 'Content-Type': 'application/json' }
+    });
+    const quotaRes = await analyzeCivicIssue({ description: 'There is a broken streetlight beside the road.' });
+    assert.equal(quotaRes.aiAvailable, false);
+    assert.equal(quotaRes.errorCode, 'RATE_LIMITED');
+    assert.match(quotaRes.warning, /quota or rate limit/i);
 
     assert.equal(redactPii('Email me at a@b.com or +1 555-123-4567'), 'Email me at [email-redacted] or [phone-redacted]');
     assert.equal(redactSecrets('Key AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz1234 failed'), 'Key [redacted-key] failed');

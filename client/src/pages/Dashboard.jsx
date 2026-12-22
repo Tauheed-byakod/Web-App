@@ -115,11 +115,13 @@ function AiInsightsCard({ admin, departmentId }) {
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {data && (
+          {loading ? (
+            <Badge tone="neutral">CONNECTING · Running AI analysis…</Badge>
+          ) : data && (
             <Badge tone={data.aiAvailable ? 'teal' : 'amber'}>
               {data.aiAvailable
-                ? `AI · ${data.provider?.toUpperCase()} (${data.model})${data.cached ? ' · cached' : ''}`
-                : 'AI Insights Unavailable'}
+                ? `AVAILABLE · ${data.provider?.toUpperCase()} (${data.model})${data.cached ? ' · cached' : ''}`
+                : `${data.status || 'UNAVAILABLE'}${data.errorCode ? ` · ${data.errorCode}` : ''}`}
             </Badge>
           )}
           <Button variant="secondary" className="!py-1.5 !px-3 text-xs" onClick={() => load(true)} disabled={loading}>

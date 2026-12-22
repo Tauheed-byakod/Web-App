@@ -8,6 +8,7 @@ import {
 import { TtlCache, hashInput } from './ai/cache.js';
 import { ensureIssueEmbedding, findSemanticDuplicates } from './ai/embeddings.js';
 import { buildIssueAnalysisPrompt, PROMPT_VERSION } from './ai/prompts.js';
+import { friendlyProviderError } from './ai/providers/base.js';
 import { getActiveAiConfig, invokeLlm } from './ai/providers/providerFactory.js';
 import {
   IssueAnalysisSchema,
@@ -73,7 +74,14 @@ function fallbackComplaint(description, category) {
   return `${sentence.replace(/[.!?]+$/, '')}. Please inspect and address this issue.`;
 }
 
-function buildUnavailableFallback({ description, warning, similarIssues = [], provider = null, model = null }) {
+function buildUnavailableFallback({
+  description,
+  warning,
+  errorCode = 'UNAVAILABLE',
+  similarIssues = [],
+  provider = null,
+  model = null
+}) {
   const category = fallbackCategory(description || '');
   const { severity, priority, reasoning } = fallbackSeverity(description || '');
   const complaint = fallbackComplaint(description || '', category);
@@ -82,9 +90,11 @@ function buildUnavailableFallback({ description, warning, similarIssues = [], pr
 
   return {
     aiAvailable: false,
+    status: 'FALLBACK',
     analysisMode: 'fallback',
     provider,
     model,
+    errorCode,
     category,
     suggestedDepartment: deptName,
     department: deptName,
@@ -104,22 +114,11 @@ function buildUnavailableFallback({ description, warning, similarIssues = [], pr
 }
 
 function providerUnavailableWarning(error, providerLabel) {
-  if (error?.code === 'NOT_CONFIGURED') {
-    return `${providerLabel} API key is not configured. AI analysis is unavailable; transparent basic fallback suggestions are shown instead.`;
-  }
-  if (error?.code === 'RATE_LIMITED' || error?.status === 429) {
-    return `${providerLabel} quota or rate limit reached. AI analysis is temporarily unavailable; basic fallback suggestions are shown instead.`;
-  }
-  if (error?.code === 'AUTH_ERROR' || error?.status === 401 || error?.status === 403) {
-    return `${providerLabel} rejected the API key or permissions. Check your backend key configuration; basic fallback suggestions are shown instead.`;
-  }
-  if (error?.code === 'MODEL_NOT_FOUND' || error?.status === 404) {
-    return `The configured ${providerLabel} model was not found. Check model configuration; basic fallback suggestions are shown instead.`;
-  }
-  if (error?.code === 'TIMEOUT') {
-    return `${providerLabel} timed out before completing analysis. Basic fallback suggestions are shown instead.`;
-  }
-  return `${providerLabel} is temporarily unavailable. Basic fallback suggestions are shown instead.`;
+  const friendly = friendlyProviderError(error, providerLabel);
+  return {
+    code: friendly.code,
+    message: `${friendly.message} Basic fallback suggestions are shown instead.`
+  };
 }
 
 export function parseGeminiAnalysis(text) {
@@ -198,7 +197,7 @@ export async function analyzeCivicIssue({
       messages: [{ role: 'user', content: prompt.user }],
       image: image?.buffer ? image : null,
       jsonMode: true,
-      maxTokens: 900,
+      maxTokens: 1600,
       temperature: 0.15
     });
 
@@ -209,6 +208,7 @@ export async function analyzeCivicIssue({
         similarIssues: duplicateSearch.matches,
         provider: llmResult.provider,
         model: llmResult.model,
+        errorCode: 'MALFORMED_RESPONSE',
         warning: `${cfg.providerLabel} returned a malformed structured response. Basic fallback suggestions are shown instead.`
       });
     }
@@ -227,9 +227,11 @@ export async function analyzeCivicIssue({
 
     const output = {
       aiAvailable: true,
+      status: 'AVAILABLE',
       analysisMode: 'ai',
       provider: llmResult.provider,
       model: llmResult.model,
+      errorCode: null,
       category: parsed.category,
       suggestedDepartment: verifiedDepartment,
       department: verifiedDepartment,
@@ -252,12 +254,14 @@ export async function analyzeCivicIssue({
     return output;
   } catch (error) {
     console.warn(`AI analysis unavailable (${activeProvider}):`, redactSecrets(error?.message));
+    const friendly = providerUnavailableWarning(error, cfg.providerLabel);
     return buildUnavailableFallback({
       description,
       similarIssues: duplicateSearch.matches,
       provider: activeProvider,
       model: cfg.model,
-      warning: providerUnavailableWarning(error, cfg.providerLabel)
+      errorCode: friendly.code,
+      warning: friendly.message
     });
   }
 }

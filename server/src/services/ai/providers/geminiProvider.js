@@ -1,7 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 import { classifySdkError, withTimeout } from './base.js';
 
-export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 export const DEFAULT_GEMINI_EMBEDDING_MODEL = 'gemini-embedding-001';
 
 export function isGeminiConfigured() {
@@ -14,7 +14,7 @@ export async function generateWithGemini({
   messages,
   image,
   jsonMode = true,
-  maxTokens = 1200,
+  maxTokens = 1600,
   temperature = 0.2,
   timeoutMs = 15000
 }) {

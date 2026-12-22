@@ -2,6 +2,7 @@ import { db } from '../../db/index.js';
 import { SLA_HOURS, hoursBetween } from '../civic.js';
 import { findSemanticDuplicates } from './embeddings.js';
 import { buildCivicChatPrompt } from './prompts.js';
+import { friendlyProviderError } from './providers/base.js';
 import { getActiveAiConfig, invokeLlm } from './providers/providerFactory.js';
 import { ChatResponseSchema, parseStructuredJson, redactPii, redactSecrets } from './schemas.js';
 
@@ -20,7 +21,6 @@ async function retrieveGroundedContext({ message, user }) {
   const allowedIssueIds = new Set();
   const sections = [];
 
-  // 1. Citywide verified snapshot
   const totals = db.prepare(`
     SELECT COUNT(*) AS total,
       SUM(CASE WHEN status='Resolved' THEN 1 ELSE 0 END) AS resolved,
@@ -37,7 +37,6 @@ async function retrieveGroundedContext({ message, user }) {
     `Official SLA Targets (hours): ${Object.entries(SLA_HOURS).map(([k, v]) => `${k}=${v}h`).join(', ')}`
   );
 
-  // 2. Specific issues mentioned by #ID
   const mentionedIds = extractMentionedIssueIds(message);
   if (mentionedIds.length) {
     const placeholders = mentionedIds.map(() => '?').join(',');
@@ -66,7 +65,6 @@ async function retrieveGroundedContext({ message, user }) {
     }
   }
 
-  // 3. Authenticated user's recent reports
   if (user?.id) {
     const mine = db.prepare(`
       SELECT i.id, i.title, i.category, i.status, d.name AS department_name, w.name AS ward_name
@@ -86,7 +84,6 @@ async function retrieveGroundedContext({ message, user }) {
     }
   }
 
-  // 4. Semantic or keyword RAG retrieval for relevant open issues
   const semantic = await findSemanticDuplicates({ description: message, limit: 4, minSimilarity: 0.55 });
   let relevant = semantic.matches;
   if (!relevant.length) {
@@ -145,26 +142,30 @@ export async function runCivicChat({ message, history = [], user = null, provide
       system: prompt.system,
       messages: [...trimmedHistory, { role: 'user', content: cleanMessage }],
       jsonMode: true,
-      maxTokens: 800,
+      maxTokens: 1200,
       temperature: 0.25
     });
 
     const parsed = parseStructuredJson(llmResult.text, ChatResponseSchema);
     if (!parsed) {
-      // If provider returned plain conversational text instead of JSON, surface safely without inventing citations
       const safeText = llmResult.text?.trim().slice(0, 2000);
-      if (safeText) {
+      if (safeText && !safeText.startsWith('{')) {
         return {
           aiAvailable: true,
+          status: 'AVAILABLE',
           provider: llmResult.provider,
           model: llmResult.model,
+          errorCode: null,
           reply: safeText,
           citedIssues: [],
           suggestedFollowUps: ['Check status of a report by #ID', 'What are the SLA timelines?'],
           warning: null
         };
       }
-      throw new Error('Malformed empty response from AI provider');
+      throw Object.assign(new Error('Malformed structured JSON response from AI provider'), {
+        code: 'MALFORMED_RESPONSE',
+        status: 502
+      });
     }
 
     const verifiedCitedIds = [...new Set(parsed.citedIssueIds.filter(id => allowedIssueIds.has(id)))];
@@ -174,8 +175,10 @@ export async function runCivicChat({ message, history = [], user = null, provide
 
     return {
       aiAvailable: true,
+      status: 'AVAILABLE',
       provider: llmResult.provider,
       model: llmResult.model,
+      errorCode: null,
       reply: parsed.reply,
       citedIssues,
       suggestedFollowUps: parsed.suggestedFollowUps,
@@ -183,17 +186,20 @@ export async function runCivicChat({ message, history = [], user = null, provide
     };
   } catch (error) {
     console.warn('AI chat unavailable:', redactSecrets(error?.message));
+    const friendly = friendlyProviderError(error, cfg.providerLabel);
     const lookupNote = mentionedRows.length
       ? `\n\nVerified database lookup for mentioned reports:\n${mentionedRows.map(r => `• #${r.id} "${r.title}" — ${r.status} (${r.category})`).join('\n')}`
       : '';
     return {
       aiAvailable: false,
+      status: friendly.code === 'NOT_CONFIGURED' ? 'UNCONFIGURED' : 'UNAVAILABLE',
       provider: providerOverride || cfg.provider,
       model: cfg.model,
-      reply: `The AI Civic Assistant is temporarily unavailable (${cfg.providerLabel} is not configured or unreachable). You can still browse live issues on Explore, check SLA targets (Water Leak 24h, Garbage/Drainage 48h, Pothole 72h, Streetlight/Other 120h), or look up specific reports by #ID.${lookupNote}`,
+      errorCode: friendly.code,
+      reply: `The AI Civic Assistant is temporarily unavailable (${friendly.message}). You can still browse live issues on Explore, check SLA targets (Water Leak 24h, Garbage/Drainage 48h, Pothole 72h, Streetlight/Other 120h), or look up specific reports by #ID.${lookupNote}`,
       citedIssues: mentionedRows,
       suggestedFollowUps: [],
-      warning: 'AI chat assistant is temporarily unavailable.'
+      warning: friendly.message
     };
   }
 }

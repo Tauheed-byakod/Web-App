@@ -10,12 +10,15 @@ process.env.NODE_ENV = 'test';
 process.env.DATABASE_PATH = path.join(tempDir, 'test.sqlite');
 process.env.UPLOAD_DIR = path.join(tempDir, 'uploads');
 process.env.JWT_SECRET = 'test-secret-for-automated-integration-suite';
+
+await import('../config.js');
 delete process.env.GEMINI_API_KEY;
 delete process.env.OPENAI_API_KEY;
 delete process.env.ANTHROPIC_API_KEY;
 
 const { app } = await import('../app.js');
 const { db } = await import('../db/index.js');
+const { resetAiRuntimeHealth } = await import('../services/ai/providers/providerFactory.js');
 
 let server;
 let baseUrl;
@@ -76,6 +79,8 @@ test('health, meta catalog, and safe AI status endpoint', async () => {
   assert.equal(aiStatus.status, 200);
   assert.equal(aiStatus.payload.ai.provider, 'gemini');
   assert.equal(aiStatus.payload.ai.configured, false);
+  assert.equal(aiStatus.payload.ai.status, 'UNCONFIGURED');
+  assert.equal(aiStatus.payload.ai.verified, false);
   assert.equal(JSON.stringify(aiStatus.payload).includes('API_KEY'), false);
 });
 
@@ -204,7 +209,8 @@ test('issue reporting, upload validation, semantic duplicates, AI enrichment, ch
 
   const officialInsights = await request('/official/insights', { token: roads.token });
   assert.equal(officialInsights.status, 200);
-  assert.equal(officialInsights.payload.status, 'unavailable');
+  assert.equal(officialInsights.payload.status, 'UNCONFIGURED');
+  assert.equal(officialInsights.payload.errorCode, 'NOT_CONFIGURED');
   assert.ok(officialInsights.payload.metrics.byCategory.length > 0);
 
   // Upvote & comment by Citizen Two
@@ -352,6 +358,7 @@ test('semantic duplicate detection via real vector embeddings matches non-overla
     assert.ok(sim.payload.matches[0].similarityPercent >= 95);
     assert.equal(sim.payload.matches[0].matchType, 'semantic');
   } finally {
+    resetAiRuntimeHealth();
     globalThis.fetch = realFetch;
     if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = originalKey;
@@ -442,6 +449,19 @@ test('AI chat RAG grounding, official insights caching, and on-demand issue enri
   };
 
   try {
+    resetAiRuntimeHealth();
+    // Before probing, /api/ai/status reports CONFIGURED (not falsely AVAILABLE)
+    const preProbe = await request('/ai/status');
+    assert.equal(preProbe.status, 200);
+    assert.equal(preProbe.payload.ai.status, 'CONFIGURED');
+    assert.equal(preProbe.payload.ai.verified, false);
+
+    // Live probe verifies real connectivity -> AVAILABLE
+    const postProbe = await request('/ai/status?probe=true&force=true');
+    assert.equal(postProbe.status, 200);
+    assert.equal(postProbe.payload.ai.status, 'AVAILABLE');
+    assert.equal(postProbe.payload.ai.verified, true);
+
     const c1 = (await request('/auth/login', { method: 'POST', body: { email: 'citizen1@test.local', password: 'password123' } })).payload;
     const roads = (await request('/auth/login', { method: 'POST', body: { email: 'roads@test.local', password: 'demo123' } })).payload;
 
@@ -475,6 +495,7 @@ test('AI chat RAG grounding, official insights caching, and on-demand issue enri
     assert.equal(enrich.payload.issue.ai_status, 'completed');
     assert.equal(enrich.payload.issue.ai_provider, 'gemini');
   } finally {
+    resetAiRuntimeHealth();
     globalThis.fetch = realFetch;
     if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = originalKey;

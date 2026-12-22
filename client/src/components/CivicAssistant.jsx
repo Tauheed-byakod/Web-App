@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Bot, ExternalLink, LoaderCircle, MessageSquare, Send, Sparkles, X } from 'lucide-react';
+import { Bot, ExternalLink, LoaderCircle, MessageSquare, RefreshCw, Send, Sparkles, X } from 'lucide-react';
 import { api } from '../api';
 import { useAuth } from '../context/AuthContext';
 import { Badge, cls } from './ui';
@@ -11,27 +11,50 @@ const STARTER_PROMPTS = [
   'Check status of report #1'
 ];
 
+const ERROR_LABELS = {
+  NOT_CONFIGURED: 'API key missing',
+  AUTH_ERROR: 'Invalid API key',
+  MODEL_NOT_FOUND: 'Model unavailable',
+  RATE_LIMITED: 'Quota/rate limited',
+  TIMEOUT: 'Request timed out',
+  MALFORMED_RESPONSE: 'Malformed AI response',
+  UNAVAILABLE: 'Provider unreachable'
+};
+
 export function CivicAssistant() {
   const { user } = useAuth();
   const [open, setOpen] = useState(false);
   const [aiMeta, setAiMeta] = useState(null);
+  const [probing, setProbing] = useState(false);
   const [messages, setMessages] = useState([
     {
       role: 'assistant',
       content: 'Hi! I’m the CivicGaps AI Assistant. Ask me about report statuses (e.g. `#1`), SLA targets, or how to describe a neighbourhood issue.',
       citedIssues: [],
       suggestedFollowUps: STARTER_PROMPTS,
-      aiPowered: null
+      statusBadge: null
     }
   ]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const scrollRef = useRef(null);
 
+  const checkAiHealth = useCallback(async (force = false) => {
+    setProbing(true);
+    try {
+      const res = await api(`/ai/status?probe=true${force ? '&force=true' : ''}`);
+      setAiMeta(res.ai);
+    } catch {
+      setAiMeta({ status: 'UNAVAILABLE', errorCode: 'UNAVAILABLE', providerLabel: 'AI Service' });
+    } finally {
+      setProbing(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (!open || aiMeta) return;
-    api('/ai/status').then(res => setAiMeta(res.ai)).catch(() => {});
-  }, [open, aiMeta]);
+    checkAiHealth(false);
+  }, [open, aiMeta, checkAiHealth]);
 
   useEffect(() => {
     if (open && scrollRef.current) {
@@ -58,6 +81,14 @@ export function CivicAssistant() {
         method: 'POST',
         body: { message: text, history }
       });
+      setAiMeta(curr => ({
+        ...(curr || {}),
+        provider: res.provider,
+        model: res.model,
+        status: res.aiAvailable ? 'AVAILABLE' : (res.status || 'UNAVAILABLE'),
+        errorCode: res.errorCode || null,
+        errorMessage: res.warning || null
+      }));
       setMessages(curr => [
         ...curr,
         {
@@ -65,7 +96,8 @@ export function CivicAssistant() {
           content: res.reply,
           citedIssues: res.citedIssues || [],
           suggestedFollowUps: res.suggestedFollowUps || [],
-          aiPowered: res.aiAvailable,
+          statusBadge: res.aiAvailable ? 'AVAILABLE' : (res.status || 'UNAVAILABLE'),
+          errorCode: res.errorCode || null,
           provider: res.provider,
           model: res.model
         }
@@ -78,13 +110,35 @@ export function CivicAssistant() {
           content: e.message || 'Unable to reach the assistant right now.',
           citedIssues: [],
           suggestedFollowUps: [],
-          aiPowered: false
+          statusBadge: 'UNAVAILABLE',
+          errorCode: 'UNAVAILABLE'
         }
       ]);
     } finally {
       setSending(false);
     }
   };
+
+  const effectiveStatus = (probing || sending)
+    ? 'CONNECTING'
+    : (aiMeta?.status || (aiMeta?.configured ? 'CONFIGURED' : 'UNCONFIGURED'));
+
+  const statusLine = (() => {
+    if (effectiveStatus === 'CONNECTING') {
+      return `CONNECTING · ${aiMeta?.providerLabel || 'Checking AI provider'}…`;
+    }
+    if (effectiveStatus === 'AVAILABLE') {
+      return `AVAILABLE · ${aiMeta?.providerLabel || aiMeta?.provider} (${aiMeta?.model})`;
+    }
+    if (effectiveStatus === 'CONFIGURED') {
+      return `CONFIGURED · ${aiMeta?.providerLabel || 'AI'} (${aiMeta?.model}) — unverified`;
+    }
+    if (effectiveStatus === 'UNCONFIGURED') {
+      return `UNCONFIGURED · ${aiMeta?.providerLabel || 'AI'} key missing`;
+    }
+    const reason = ERROR_LABELS[aiMeta?.errorCode] || 'Unavailable';
+    return `UNAVAILABLE · ${reason} (${aiMeta?.model || 'AI'})`;
+  })();
 
   return (
     <div className="fixed bottom-4 left-4 z-[1200]">
@@ -95,29 +149,41 @@ export function CivicAssistant() {
           className="mb-3 flex h-[min(520px,calc(100vh-120px))] w-[min(390px,calc(100vw-32px))] flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-[#0e2032]"
         >
           <div className="flex items-center justify-between border-b border-slate-100 bg-navy-900 px-4 py-3 text-white dark:border-slate-800">
-            <div className="flex items-center gap-2.5">
-              <span className="grid h-8 w-8 place-items-center rounded-xl bg-teal-500/20 text-teal-300">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <span className={cls(
+                'grid h-8 w-8 shrink-0 place-items-center rounded-xl',
+                effectiveStatus === 'AVAILABLE' ? 'bg-teal-500/20 text-teal-300'
+                  : effectiveStatus === 'CONNECTING' ? 'bg-blue-500/20 text-blue-300'
+                    : 'bg-amber-500/20 text-amber-300'
+              )}>
                 <Bot size={17} />
               </span>
-              <div>
+              <div className="min-w-0">
                 <p className="text-sm font-extrabold leading-tight">Civic Assistant</p>
-                <p className="text-[10px] text-slate-300">
-                  {aiMeta
-                    ? aiMeta.configured
-                      ? `AI active · ${aiMeta.providerLabel} (${aiMeta.model})`
-                      : `AI unavailable · ${aiMeta.providerLabel} unconfigured`
-                    : 'Grounded in live Metro City records'}
+                <p className="truncate text-[10px] text-slate-300" title={aiMeta?.errorMessage || statusLine}>
+                  {statusLine}
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              aria-label="Close AI Assistant"
-              onClick={() => setOpen(false)}
-              className="rounded-lg p-1 text-slate-300 hover:bg-white/10 hover:text-white"
-            >
-              <X size={17} />
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                aria-label="Re-check AI connection"
+                onClick={() => checkAiHealth(true)}
+                disabled={probing}
+                className="rounded-lg p-1 text-slate-300 hover:bg-white/10 hover:text-white disabled:opacity-50"
+              >
+                <RefreshCw size={14} className={probing ? 'animate-spin' : ''} />
+              </button>
+              <button
+                type="button"
+                aria-label="Close AI Assistant"
+                onClick={() => setOpen(false)}
+                className="rounded-lg p-1 text-slate-300 hover:bg-white/10 hover:text-white"
+              >
+                <X size={17} />
+              </button>
+            </div>
           </div>
 
           <div ref={scrollRef} className="flex-1 space-y-3 overflow-y-auto p-4">
@@ -129,10 +195,15 @@ export function CivicAssistant() {
                     ? 'bg-teal-600 text-white'
                     : 'border border-slate-100 bg-slate-50 text-slate-700 dark:border-slate-800 dark:bg-slate-800/70 dark:text-slate-200'
                 )}>
-                  {msg.role === 'assistant' && msg.aiPowered !== null && (
-                    <div className="mb-1.5 flex items-center gap-1.5">
-                      <Badge tone={msg.aiPowered ? 'teal' : 'amber'} className="!px-2 !py-0.5 !text-[9px]">
-                        {msg.aiPowered ? `AI · ${msg.provider}` : 'AI Unavailable'}
+                  {msg.role === 'assistant' && msg.statusBadge && (
+                    <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+                      <Badge
+                        tone={msg.statusBadge === 'AVAILABLE' ? 'teal' : 'amber'}
+                        className="!px-2 !py-0.5 !text-[9px]"
+                      >
+                        {msg.statusBadge === 'AVAILABLE'
+                          ? `AI AVAILABLE · ${msg.provider}`
+                          : `${msg.statusBadge}${msg.errorCode ? ` · ${ERROR_LABELS[msg.errorCode] || msg.errorCode}` : ''}`}
                       </Badge>
                       {msg.citedIssues?.length > 0 && (
                         <Badge tone="green" className="!px-2 !py-0.5 !text-[9px]">Verified DB</Badge>
@@ -175,7 +246,7 @@ export function CivicAssistant() {
             ))}
             {sending && (
               <div className="flex items-center gap-2 text-xs text-slate-400">
-                <LoaderCircle className="animate-spin" size={14} /> Checking verified records &amp; drafting reply…
+                <LoaderCircle className="animate-spin" size={14} /> Connecting to AI &amp; checking verified records…
               </div>
             )}
           </div>

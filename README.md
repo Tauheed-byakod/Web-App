@@ -62,7 +62,7 @@ Open [http://127.0.0.1:5173](http://127.0.0.1:5173). The API health check is at 
 
 ### AI Provider Configuration (`server/.env`)
 
-- **Google Gemini (Default):** Set `AI_PROVIDER=gemini` and `GEMINI_API_KEY=...` (default model `gemini-2.5-flash`, embedding `gemini-embedding-001`).
+- **Google Gemini (Default):** Set `AI_PROVIDER=gemini` and `GEMINI_API_KEY=...` (default model `gemini-3.5-flash-lite`, embedding `gemini-embedding-001`).
 - **OpenAI GPT:** Set `AI_PROVIDER=openai` and `OPENAI_API_KEY=...` (default model `gpt-4o-mini`, embedding `text-embedding-3-small`).
 - **Anthropic Claude:** Set `AI_PROVIDER=anthropic` and `ANTHROPIC_API_KEY=...` (default model `claude-3-5-haiku-latest`; optionally pair with `GEMINI_API_KEY` or `OPENAI_API_KEY` for vector embeddings).
 

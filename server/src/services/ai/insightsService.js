@@ -1,5 +1,6 @@
 import { db } from '../../db/index.js';
 import { buildTrendInsightsPrompt } from './prompts.js';
+import { friendlyProviderError } from './providers/base.js';
 import { getActiveAiConfig, invokeLlm } from './providers/providerFactory.js';
 import { TrendInsightsSchema, parseStructuredJson, redactPii, redactSecrets } from './schemas.js';
 
@@ -79,11 +80,12 @@ export async function generateAdminInsights({ departmentId = null, forceRefresh 
       if (!Number.isNaN(ageMs) && ageMs < CACHE_TTL_MS) {
         return {
           aiAvailable: true,
-          status: 'ai',
+          status: 'AVAILABLE',
           provider: cached.provider,
           model: cached.model,
           cached: true,
           generatedAt: cached.created_at,
+          errorCode: null,
           insights: JSON.parse(cached.payload_json),
           warning: null
         };
@@ -95,11 +97,12 @@ export async function generateAdminInsights({ departmentId = null, forceRefresh 
   if (!cfg.configured) {
     return {
       aiAvailable: false,
-      status: 'unavailable',
+      status: 'UNCONFIGURED',
       provider: cfg.provider,
       model: cfg.model,
       cached: false,
       generatedAt: null,
+      errorCode: 'NOT_CONFIGURED',
       insights: null,
       metrics,
       warning: `${cfg.providerLabel} is not configured. Configure an AI provider key on the backend to generate live trend insights.`
@@ -120,12 +123,15 @@ export async function generateAdminInsights({ departmentId = null, forceRefresh 
       system: prompt.system,
       messages: [{ role: 'user', content: prompt.user }],
       jsonMode: true,
-      maxTokens: 1100,
+      maxTokens: 1800,
       temperature: 0.2
     });
     const parsed = parseStructuredJson(llmResult.text, TrendInsightsSchema);
     if (!parsed) {
-      throw new Error('Malformed trend insights JSON from AI provider');
+      throw Object.assign(new Error('Malformed trend insights JSON from AI provider'), {
+        code: 'MALFORMED_RESPONSE',
+        status: 502
+      });
     }
 
     const nowIso = new Date().toISOString();
@@ -141,26 +147,29 @@ export async function generateAdminInsights({ departmentId = null, forceRefresh 
 
     return {
       aiAvailable: true,
-      status: 'ai',
+      status: 'AVAILABLE',
       provider: llmResult.provider,
       model: llmResult.model,
       cached: false,
       generatedAt: nowIso,
+      errorCode: null,
       insights: parsed,
       warning: null
     };
   } catch (error) {
     console.warn('AI insights unavailable:', redactSecrets(error?.message));
+    const friendly = friendlyProviderError(error, cfg.providerLabel);
     return {
       aiAvailable: false,
-      status: 'unavailable',
+      status: 'UNAVAILABLE',
       provider: cfg.provider,
       model: cfg.model,
       cached: false,
       generatedAt: null,
+      errorCode: friendly.code,
       insights: null,
       metrics,
-      warning: `${cfg.providerLabel} could not generate trend insights right now. Operational metrics remain accurate below.`
+      warning: `${friendly.message} Operational metrics remain accurate below.`
     };
   }
 }

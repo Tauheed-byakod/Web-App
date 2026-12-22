@@ -301,11 +301,13 @@ export function ReportPage() {
             <div className="mb-5 rounded-xl border border-teal-200 bg-teal-50/70 p-4 text-sm dark:border-teal-900/60 dark:bg-teal-950/20">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="flex items-center gap-1.5 font-extrabold text-teal-950 dark:text-teal-100">
-                  <Bot size={16} /> {analysis.aiAvailable ? 'AI Triage Analysis' : 'Basic Fallback Analysis'}
+                  <Bot size={16} /> {analysis.aiAvailable ? 'AI Triage Analysis' : 'Fallback Analysis (AI Unavailable)'}
                 </h3>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <Badge tone={analysis.aiAvailable ? 'teal' : 'amber'}>
-                    {analysis.aiAvailable ? `${analysis.provider?.toUpperCase()} · ${analysis.model}` : 'AI Unavailable · Fallback'}
+                    {analysis.aiAvailable
+                      ? `AVAILABLE · ${analysis.provider?.toUpperCase()} (${analysis.model})`
+                      : `FALLBACK · ${analysis.errorCode || 'UNAVAILABLE'}`}
                   </Badge>
                   {analysis.confidence != null && (
                     <Badge tone="green">{Math.round(analysis.confidence * 100)}% confidence</Badge>
